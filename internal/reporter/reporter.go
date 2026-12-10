@@ -3,13 +3,15 @@
 package reporter
 
 import (
+	"cmp"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/jainiltailor/wordcounter/internal/counter"
 )
@@ -25,8 +27,8 @@ const (
 
 // Options configures report generation.
 type Options struct {
-	Format    Format
-	SortBy    string // "words", "lines", "chars", "bytes", "name" — default: input order
+	Format     Format
+	SortBy     string // "words", "lines", "chars", "bytes", "name" — default: input order
 	Descending bool
 	ShowBytes  bool
 	NoColor    bool
@@ -49,7 +51,6 @@ const (
 	colGreen  = "\033[32m"
 	colYellow = "\033[33m"
 	colRed    = "\033[31m"
-	colGray   = "\033[90m"
 )
 
 func (o *Options) c(code string) string {
@@ -63,6 +64,9 @@ func (o *Options) c(code string) string {
 
 // Print writes the formatted report to o.Out (defaults to os.Stdout).
 func Print(stats *counter.Stats, opts Options) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
 	files := applySort(stats.Files, opts)
 
 	switch opts.Format {
@@ -75,70 +79,105 @@ func Print(stats *counter.Stats, opts Options) error {
 	}
 }
 
+// Validate reports an unknown format or sort key. Empty values mean default.
+func (o Options) Validate() error {
+	switch o.Format {
+	case "", FormatTable, FormatJSON, FormatCSV:
+	default:
+		return fmt.Errorf("unknown format %q (use table, json or csv)", o.Format)
+	}
+	switch o.SortBy {
+	case "", "words", "lines", "chars", "bytes", "name":
+	default:
+		return fmt.Errorf("unknown sort key %q (use words, lines, chars, bytes or name)", o.SortBy)
+	}
+	return nil
+}
+
 // ─── Table format ────────────────────────────────────────────────────────────
 
+// tableRow is one table line before padding and colour are applied.
+type tableRow struct {
+	cells []string // numeric columns
+	label string   // file column
+	color string
+}
+
+// printTable pads the plain text first and colours it afterwards, because
+// colour codes have no width on screen and would break the alignment.
 func printTable(files []*counter.FileResult, stats *counter.Stats, opts Options) error {
-	w := tabwriter.NewWriter(opts.out(), 0, 0, 2, ' ', 0)
+	cells := func(f *counter.FileResult) []string {
+		row := []string{
+			strconv.FormatInt(f.Lines, 10),
+			strconv.FormatInt(f.Words, 10),
+			strconv.FormatInt(f.Chars, 10),
+		}
+		if opts.ShowBytes {
+			row = append(row, strconv.FormatInt(f.Bytes, 10))
+		}
+		return row
+	}
 
-	// Header
-	header := fmt.Sprintf("%s%sLINES\tWORDS\tCHARS%s",
-		opts.c(colBold), opts.c(colCyan),
-		opts.c(colReset),
-	)
+	header := tableRow{cells: []string{"LINES", "WORDS", "CHARS"}, label: "FILE", color: colBold + colCyan}
 	if opts.ShowBytes {
-		header += fmt.Sprintf("%s\tBYTES%s", opts.c(colBold+colCyan), opts.c(colReset))
+		header.cells = append(header.cells, "BYTES")
 	}
-	header += "\tFILE"
-	fmt.Fprintln(w, header)
-	fmt.Fprintln(w, strings.Repeat("─", 6)+"\t"+strings.Repeat("─", 6)+"\t"+strings.Repeat("─", 6)+"\t"+"────────────────────────────")
 
+	rows := []tableRow{header}
 	for _, f := range files {
+		row := tableRow{cells: cells(f), label: counter.ShortPath(f.Path), color: colGreen}
 		if f.Error != nil {
-			fmt.Fprintf(w, "%s%s\t%s\t%s\t%s%s\n",
-				opts.c(colRed), "ERR", "ERR", "ERR",
-				counter.ShortPath(f.Path)+": "+f.Error.Error(),
-				opts.c(colReset),
-			)
-			continue
+			for i := range row.cells {
+				row.cells[i] = "ERR"
+			}
+			row.color = colRed
 		}
-		line := fmt.Sprintf("%s%d\t%d\t%d%s",
-			opts.c(colGray),
-			f.Lines, f.Words, f.Chars,
-			opts.c(colReset),
-		)
-		if opts.ShowBytes {
-			line += fmt.Sprintf("\t%d", f.Bytes)
-		}
-		line += "\t" + opts.c(colGreen) + counter.ShortPath(f.Path) + opts.c(colReset)
-		fmt.Fprintln(w, line)
+		rows = append(rows, row)
 	}
 
-	// Separator + total
-	if len(files) > 1 {
-		fmt.Fprintln(w, strings.Repeat("─", 6)+"\t"+strings.Repeat("─", 6)+"\t"+strings.Repeat("─", 6)+"\t"+"────────────────────────────")
-		total := fmt.Sprintf("%s%s%d\t%d\t%d%s",
-			opts.c(colBold), opts.c(colYellow),
-			stats.Total.Lines, stats.Total.Words, stats.Total.Chars,
-			opts.c(colReset),
-		)
-		if opts.ShowBytes {
-			total += fmt.Sprintf("\t%d", stats.Total.Bytes)
+	hasTotal := len(files) > 1
+	if hasTotal {
+		counted := len(files) - len(stats.Errors)
+		plural := "s"
+		if counted == 1 {
+			plural = ""
 		}
-		total += fmt.Sprintf("\t%sTOTAL (%d files, %d workers)%s",
-			opts.c(colBold), len(files), stats.Workers, opts.c(colReset))
-		fmt.Fprintln(w, total)
+		rows = append(rows, tableRow{
+			cells: cells(&stats.Total),
+			label: fmt.Sprintf("TOTAL (%d file%s, %d workers)", counted, plural, stats.Workers),
+			color: colBold + colYellow,
+		})
 	}
 
-	// Errors summary
-	if len(stats.Errors) > 0 {
-		fmt.Fprintf(opts.out(), "\n%s%d file(s) could not be read:%s\n",
-			opts.c(colRed), len(stats.Errors), opts.c(colReset))
-		for _, e := range stats.Errors {
-			fmt.Fprintf(opts.out(), "  • %s: %v\n", counter.ShortPath(e.Path), e.Error)
+	widths := make([]int, len(header.cells))
+	for _, row := range rows {
+		for i, c := range row.cells {
+			widths[i] = max(widths[i], len(c))
+		}
+	}
+	rule := ""
+	for _, w := range widths {
+		rule += strings.Repeat("─", w) + "  "
+	}
+	rule += strings.Repeat("─", 28)
+
+	var b strings.Builder
+	for i, row := range rows {
+		if hasTotal && i == len(rows)-1 {
+			b.WriteString(rule + "\n")
+		}
+		b.WriteString(opts.c(row.color))
+		for j, c := range row.cells {
+			fmt.Fprintf(&b, "%*s  ", widths[j], c)
+		}
+		b.WriteString(row.label + opts.c(colReset) + "\n")
+		if i == 0 {
+			b.WriteString(rule + "\n")
 		}
 	}
 
-	return w.Flush()
+	_, err := io.WriteString(opts.out(), b.String())
+	return err
 }
 
 // ─── JSON format ─────────────────────────────────────────────────────────────
@@ -160,7 +199,7 @@ type jsonOutput struct {
 }
 
 func printJSON(files []*counter.FileResult, stats *counter.Stats, opts Options) error {
-	out := jsonOutput{Workers: stats.Workers, Errors: len(stats.Errors)}
+	out := jsonOutput{Files: []jsonFile{}, Workers: stats.Workers, Errors: len(stats.Errors)}
 	for _, f := range files {
 		jf := jsonFile{
 			Path:  counter.ShortPath(f.Path),
@@ -179,7 +218,9 @@ func printJSON(files []*counter.FileResult, stats *counter.Stats, opts Options) 
 		Lines: stats.Total.Lines,
 		Words: stats.Total.Words,
 		Chars: stats.Total.Chars,
-		Bytes: stats.Total.Bytes,
+	}
+	if opts.ShowBytes {
+		out.Total.Bytes = stats.Total.Bytes
 	}
 	enc := json.NewEncoder(opts.out())
 	enc.SetIndent("", "  ")
@@ -189,65 +230,63 @@ func printJSON(files []*counter.FileResult, stats *counter.Stats, opts Options) 
 // ─── CSV format ──────────────────────────────────────────────────────────────
 
 func printCSV(files []*counter.FileResult, stats *counter.Stats, opts Options) error {
-	out := opts.out()
-	header := "path,lines,words,chars"
-	if opts.ShowBytes {
-		header += ",bytes"
-	}
-	fmt.Fprintln(out, header)
+	w := csv.NewWriter(opts.out())
 
-	emit := func(f *counter.FileResult) {
-		row := fmt.Sprintf("%q,%d,%d,%d",
-			counter.ShortPath(f.Path), f.Lines, f.Words, f.Chars)
-		if opts.ShowBytes {
-			row += fmt.Sprintf(",%d", f.Bytes)
+	header := []string{"path", "lines", "words", "chars"}
+	if opts.ShowBytes {
+		header = append(header, "bytes")
+	}
+	rows := [][]string{header}
+
+	addRow := func(name string, f *counter.FileResult) {
+		row := []string{
+			name,
+			strconv.FormatInt(f.Lines, 10),
+			strconv.FormatInt(f.Words, 10),
+			strconv.FormatInt(f.Chars, 10),
 		}
-		fmt.Fprintln(out, row)
+		if opts.ShowBytes {
+			row = append(row, strconv.FormatInt(f.Bytes, 10))
+		}
+		rows = append(rows, row)
 	}
 
 	for _, f := range files {
 		if f.Error == nil {
-			emit(f)
+			addRow(counter.ShortPath(f.Path), f)
 		}
 	}
-	// Emit total row
-	total := stats.Total
-	total.Path = "TOTAL"
-	emit(&total)
-	return nil
+	addRow("TOTAL", &stats.Total)
+
+	return w.WriteAll(rows) // WriteAll also flushes
 }
 
 // ─── Sort helpers ─────────────────────────────────────────────────────────────
 
 func applySort(files []*counter.FileResult, opts Options) []*counter.FileResult {
-	if opts.SortBy == "" || opts.SortBy == "name" && !opts.Descending {
-		return files // already in input / name order by default
+	if opts.SortBy == "" {
+		return files // input order
 	}
 
-	sorted := make([]*counter.FileResult, len(files))
-	copy(sorted, files)
-
-	sort.SliceStable(sorted, func(i, j int) bool {
-		a, b := sorted[i], sorted[j]
-		var less bool
+	sorted := slices.Clone(files)
+	slices.SortStableFunc(sorted, func(a, b *counter.FileResult) int {
+		var order int
 		switch opts.SortBy {
 		case "words":
-			less = a.Words < b.Words
+			order = cmp.Compare(a.Words, b.Words)
 		case "lines":
-			less = a.Lines < b.Lines
+			order = cmp.Compare(a.Lines, b.Lines)
 		case "chars":
-			less = a.Chars < b.Chars
+			order = cmp.Compare(a.Chars, b.Chars)
 		case "bytes":
-			less = a.Bytes < b.Bytes
+			order = cmp.Compare(a.Bytes, b.Bytes)
 		case "name":
-			less = counter.ShortPath(a.Path) < counter.ShortPath(b.Path)
-		default:
-			less = a.Words < b.Words
+			order = cmp.Compare(counter.ShortPath(a.Path), counter.ShortPath(b.Path))
 		}
 		if opts.Descending {
-			return !less
+			return -order
 		}
-		return less
+		return order
 	})
 	return sorted
 }
