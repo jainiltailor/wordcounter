@@ -7,7 +7,7 @@
 //	                              ──▶ Worker N ──▶ [result channel] ──┘
 //
 // Each worker is a goroutine that reads a file path from the job channel,
-// counts words/lines/chars in a single pass using a streaming scanner
+// counts words/lines/chars in a single pass through a fixed-size buffer
 // (no full-file load into memory), and sends a Result to the result channel.
 // The aggregator collects results and builds the final Stats.
 package counter
@@ -15,6 +15,7 @@ package counter
 import (
 	"bufio"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +34,7 @@ type FileResult struct {
 	Lines int64
 	Chars int64 // Unicode code points (runes), not bytes
 	Bytes int64
-	Error error  // non-nil means this file was unreadable
+	Error error // non-nil means this file was unreadable
 }
 
 // Stats is the aggregated output across all files.
@@ -71,18 +72,29 @@ func (o Options) workers() int {
 func Count(ctx context.Context, files []string, opts Options) (*Stats, error) {
 	numWorkers := opts.workers()
 
-	// Buffered channels keep workers busy without blocking the dispatcher.
-	jobCh := make(chan string, numWorkers*2)
-	resultCh := make(chan *FileResult, numWorkers*2)
+	// A job remembers its position so results can be put back in input order,
+	// whichever worker finishes first.
+	type job struct {
+		index int
+		path  string
+	}
+	type indexedResult struct {
+		index int
+		res   *FileResult
+	}
 
-	// ── Dispatcher: feeds file paths into jobCh ──────────────────────────
+	// Buffered channels keep workers busy without stalling the dispatcher.
+	jobCh := make(chan job, numWorkers*2)
+	resultCh := make(chan indexedResult, numWorkers*2)
+
+	// ── Dispatcher: feeds jobs into jobCh ────────────────────────────────
 	go func() {
 		defer close(jobCh) // signals workers to exit after draining
-		for _, path := range files {
+		for i, path := range files {
 			select {
 			case <-ctx.Done():
 				return // context cancelled — stop dispatching
-			case jobCh <- path:
+			case jobCh <- job{index: i, path: path}:
 			}
 		}
 	}()
@@ -93,13 +105,13 @@ func Count(ctx context.Context, files []string, opts Options) (*Stats, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for path := range jobCh { // exits when jobCh is closed
-				select {
-				case <-ctx.Done():
+			// One read buffer per worker, reused for every file.
+			reader := bufio.NewReaderSize(nil, readBufferSize)
+			for j := range jobCh { // exits when jobCh is closed
+				if ctx.Err() != nil {
 					return
-				default:
-					resultCh <- processFile(path)
 				}
+				resultCh <- indexedResult{index: j.index, res: processFile(j.path, reader)}
 			}
 		}()
 	}
@@ -110,60 +122,39 @@ func Count(ctx context.Context, files []string, opts Options) (*Stats, error) {
 		close(resultCh) // signals aggregator to stop
 	}()
 
-	// ── Aggregator: collects results preserving input order ───────────────
-	// Build an index so we can insert results in original order even though
-	// workers finish in non-deterministic order.
-	indexMap := make(map[string]int, len(files))
-	for i, f := range files {
-		indexMap[f] = i
+	// ── Aggregator: collects results, then builds Stats in input order ───
+	ordered := make([]*FileResult, len(files))
+	for r := range resultCh {
+		ordered[r.index] = r.res
 	}
 
-	ordered := make([]*FileResult, len(files))
-	var errs []*FileResult
-	var total FileResult
-
-	for res := range resultCh {
-		// Place result at original position.
-		if idx, ok := indexMap[res.Path]; ok {
-			ordered[idx] = res
+	stats := &Stats{Workers: numWorkers}
+	for _, res := range ordered {
+		if res == nil {
+			continue // never processed because the run was cancelled
 		}
-
+		stats.Files = append(stats.Files, res)
 		if res.Error != nil {
-			errs = append(errs, res)
+			stats.Errors = append(stats.Errors, res)
 			continue
 		}
-		total.Words += res.Words
-		total.Lines += res.Lines
-		total.Chars += res.Chars
-		total.Bytes += res.Bytes
+		stats.Total.Words += res.Words
+		stats.Total.Lines += res.Lines
+		stats.Total.Chars += res.Chars
+		stats.Total.Bytes += res.Bytes
 	}
 
-	// Filter out any nils (shouldn't happen but be safe).
-	var results []*FileResult
-	for _, r := range ordered {
-		if r != nil {
-			results = append(results, r)
-		}
-	}
-
-	stats := &Stats{
-		Files:   results,
-		Total:   total,
-		Errors:  errs,
-		Workers: numWorkers,
-	}
-
-	if ctx.Err() != nil {
-		return stats, ctx.Err()
-	}
-	return stats, nil
+	return stats, ctx.Err()
 }
 
 // ─── File processing ────────────────────────────────────────────────────────
 
-// processFile opens, scans, and counts a single file in one streaming pass.
-// Memory usage is O(line_length), not O(file_size) — safe for huge files.
-func processFile(path string) *FileResult {
+// readBufferSize is the size of each worker's read buffer.
+const readBufferSize = 64 * 1024
+
+// processFile opens and counts a single file in one streaming pass.
+// Memory use is fixed by the buffer, however large the file or its lines are.
+func processFile(path string, reader *bufio.Reader) *FileResult {
 	res := &FileResult{Path: path}
 
 	f, err := os.Open(path)
@@ -173,43 +164,63 @@ func processFile(path string) *FileResult {
 	}
 	defer f.Close()
 
-	// Single-pass streaming scan: one line at a time.
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024) // 1 MB max line
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		res.Lines++
-		res.Bytes += int64(len(scanner.Bytes())) + 1 // +1 for newline
-		res.Chars += int64(utf8.RuneCountInString(line)) + 1
-		res.Words += int64(countWords(line))
-	}
-
-	if err := scanner.Err(); err != nil {
-		res.Error = err
-	}
-
+	reader.Reset(f)
+	countInto(res, reader)
 	return res
 }
 
-// countWords counts words in a single line using the same definition as wc(1):
-// sequences of characters separated by Unicode whitespace.
-// Using strings.Fields is clean but allocates; we use a state machine instead
-// to keep allocations at zero per line.
-func countWords(line string) int {
-	count := 0
+// countInto reads r to the end and adds its totals to res.
+//
+// Every byte and rune is counted exactly as stored, so "\r\n" is two
+// characters and no newline is invented for a file that lacks a final one.
+// A last line without a newline still counts as a line. Words are runs of
+// characters separated by Unicode whitespace.
+func countInto(res *FileResult, r *bufio.Reader) {
 	inWord := false
-	for _, r := range line {
-		if unicode.IsSpace(r) {
-			inWord = false
-		} else {
-			if !inWord {
-				count++
-			}
-			inWord = true
+	last := '\n'
+
+	for {
+		// Make sure a whole rune is buffered, then take all that is there.
+		_, err := r.Peek(utf8.UTFMax)
+		if err != nil && err != io.EOF {
+			res.Error = err
+			return
 		}
+		buf, _ := r.Peek(r.Buffered())
+		if len(buf) == 0 {
+			break // end of file
+		}
+
+		n := 0
+		for n < len(buf) {
+			ch, size := rune(buf[n]), 1
+			if ch >= utf8.RuneSelf {
+				if err == nil && !utf8.FullRune(buf[n:]) {
+					break // rune is split across two reads
+				}
+				ch, size = utf8.DecodeRune(buf[n:])
+			}
+			n += size
+
+			res.Chars++
+			if ch == '\n' {
+				res.Lines++
+			}
+			if unicode.IsSpace(ch) {
+				inWord = false
+			} else if !inWord {
+				inWord = true
+				res.Words++
+			}
+			last = ch
+		}
+		res.Bytes += int64(n)
+		r.Discard(n) // cannot fail: n bytes are already buffered
 	}
-	return count
+
+	if last != '\n' {
+		res.Lines++ // unterminated final line
+	}
 }
 
 // ─── Utility helpers used by reporter ───────────────────────────────────────

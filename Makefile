@@ -2,11 +2,10 @@
 BINARY     := wordcounter
 BUILD_DIR  := ./bin
 CMD        := ./cmd/wordcounter
-MODULE     := github.com/example/wordcounter
 VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 GOFLAGS    := -ldflags="-s -w -X main.version=$(VERSION)"
 
-.PHONY: all build test test-race bench lint clean run help
+.PHONY: all build test test-race bench cover lint clean run help
 
 all: test build
 
@@ -38,10 +37,11 @@ cover:
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "✓ coverage.html generated"
 
-## lint: run go vet
+## lint: check formatting and run go vet
 lint:
+	@test -z "$$(gofmt -l .)" || { echo "run gofmt -w on:"; gofmt -l .; exit 1; }
 	go vet ./...
-	@echo "✓ vet passed"
+	@echo "✓ lint passed"
 
 ## clean: remove build artifacts
 clean:

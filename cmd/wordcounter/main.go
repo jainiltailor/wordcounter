@@ -7,15 +7,17 @@
 // Examples:
 //
 //	wordcounter *.go
-//	wordcounter -r -include="*.go" ./...
-//	wordcounter -w 8 -format=json -sort=words -desc ./src
+//	wordcounter -r -include="*.go" .
+//	wordcounter -w 8 -format=json -sort=words -desc -r ./src
 //	wordcounter -bytes file1.txt file2.txt
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -26,6 +28,98 @@ import (
 	"github.com/jainiltailor/wordcounter/internal/reporter"
 	"github.com/jainiltailor/wordcounter/internal/walker"
 )
+
+// version is a variable so the Makefile can set it with -ldflags.
+var version = "1.1.0"
+
+// Exit codes, documented in the README.
+const (
+	exitOK          = 0
+	exitUsage       = 1
+	exitInterrupted = 2
+	exitFileErrors  = 3
+)
+
+func main() {
+	// Cancel the context on Ctrl+C or SIGTERM so partial results still print.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// run holds the whole program and returns its exit code. Arguments and
+// outputs are passed in so tests can call it directly.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cfg, paths, err := parseFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return exitOK
+	}
+	if err != nil {
+		return exitUsage // the flag package has already printed the reason
+	}
+
+	if cfg.version {
+		fmt.Fprintf(stdout, "wordcounter %s (%s, %s/%s)\n",
+			version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return exitOK
+	}
+
+	repOpts := reporter.Options{
+		Format:     reporter.Format(cfg.format),
+		SortBy:     cfg.sortBy,
+		Descending: cfg.descending,
+		ShowBytes:  cfg.showBytes,
+		NoColor:    cfg.noColor || !isTTY(stdout),
+		Out:        stdout,
+	}
+	if err := repOpts.Validate(); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitUsage
+	}
+	if cfg.workers < 1 {
+		fmt.Fprintln(stderr, "error: -w must be at least 1")
+		return exitUsage
+	}
+	if len(paths) == 0 {
+		fmt.Fprintln(stderr, "error: no paths provided (run with -h for help)")
+		return exitUsage
+	}
+
+	files, err := walker.Walk(paths, walker.Options{
+		Recursive: cfg.recursive,
+		Include:   splitGlobs(cfg.include),
+		Exclude:   splitGlobs(cfg.exclude),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitUsage
+	}
+	if len(files) == 0 {
+		fmt.Fprintln(stderr, "error: no matching files found")
+		return exitUsage
+	}
+
+	// Count returns partial results when cancelled, so print them either way.
+	stats, countErr := counter.Count(ctx, files, counter.Options{Workers: cfg.workers})
+
+	if err := reporter.Print(stats, repOpts); err != nil {
+		fmt.Fprintf(stderr, "error: writing output: %v\n", err)
+		return exitUsage
+	}
+	for _, f := range stats.Errors {
+		fmt.Fprintf(stderr, "error: %v\n", f.Error) // includes the path
+	}
+
+	switch {
+	case countErr != nil:
+		return exitInterrupted
+	case len(stats.Errors) > 0:
+		return exitFileErrors
+	default:
+		return exitOK
+	}
+}
 
 // ─── CLI flags ────────────────────────────────────────────────────────────────
 
@@ -42,119 +136,29 @@ type config struct {
 	version    bool
 }
 
-const version = "1.0.0"
+func parseFlags(args []string, stderr io.Writer) (config, []string, error) {
+	var cfg config
+	fs := flag.NewFlagSet("wordcounter", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 
-func parseFlags() (config, []string) {
-	cfg := config{}
+	fs.IntVar(&cfg.workers, "w", runtime.NumCPU(), "number of parallel `workers`")
+	fs.BoolVar(&cfg.recursive, "r", false, "search directories recursively")
+	fs.StringVar(&cfg.include, "include", "", "comma-separated `globs` to include (e.g. '*.go,*.md')")
+	fs.StringVar(&cfg.exclude, "exclude", "", "comma-separated `globs` to exclude (e.g. '*_test.go')")
+	fs.StringVar(&cfg.format, "format", "table", "output format: table, json or csv")
+	fs.StringVar(&cfg.sortBy, "sort", "", "sort by words, lines, chars, bytes or name")
+	fs.BoolVar(&cfg.descending, "desc", false, "sort in descending order")
+	fs.BoolVar(&cfg.showBytes, "bytes", false, "show byte counts")
+	fs.BoolVar(&cfg.noColor, "no-color", false, "disable colour output")
+	fs.BoolVar(&cfg.version, "version", false, "print version and exit")
 
-	flag.IntVar(&cfg.workers, "w", runtime.NumCPU(),
-		"number of parallel worker goroutines (default: number of CPU cores)")
-	flag.BoolVar(&cfg.recursive, "r", false,
-		"recursively traverse directories")
-	flag.StringVar(&cfg.include, "include", "",
-		"comma-separated glob patterns to include (e.g. '*.go,*.md')")
-	flag.StringVar(&cfg.exclude, "exclude", "",
-		"comma-separated glob patterns to exclude (e.g. '*.pb.go,*_test.go')")
-	flag.StringVar(&cfg.format, "format", "table",
-		"output format: table | json | csv")
-	flag.StringVar(&cfg.sortBy, "sort", "",
-		"sort results by: words | lines | chars | bytes | name")
-	flag.BoolVar(&cfg.descending, "desc", false,
-		"sort in descending order")
-	flag.BoolVar(&cfg.showBytes, "bytes", false,
-		"show byte counts in output")
-	flag.BoolVar(&cfg.noColor, "no-color", false,
-		"disable ANSI colour output")
-	flag.BoolVar(&cfg.version, "version", false,
-		"print version and exit")
-
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, `wordcounter v%s — parallel file word counter
-
-Usage:
-  wordcounter [flags] <path> [<path> ...]
-
-Flags:
-`, version)
-		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, `
-Examples:
-  wordcounter *.txt
-  wordcounter -r -include="*.go" ./
-  wordcounter -w 8 -format=json -sort=words -desc ./src
-  wordcounter -bytes -no-color report.md > out.txt
-`)
+	fs.Usage = func() {
+		fmt.Fprint(stderr, "Usage: wordcounter [flags] <path|glob> [<path|glob> ...]\n\nFlags:\n")
+		fs.PrintDefaults()
 	}
 
-	flag.Parse()
-	return cfg, flag.Args()
-}
-
-// ─── Main ─────────────────────────────────────────────────────────────────────
-
-func main() {
-	cfg, paths := parseFlags()
-
-	if cfg.version {
-		fmt.Printf("wordcounter v%s (go%s, %s/%s)\n",
-			version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
-		os.Exit(0)
-	}
-
-	if len(paths) == 0 {
-		fmt.Fprintln(os.Stderr, "error: no paths provided")
-		flag.Usage()
-		os.Exit(1)
-	}
-
-	// ── Context with graceful cancellation on SIGINT/SIGTERM ─────────────
-	ctx, stop := signal.NotifyContext(context.Background(),
-		syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// ── Discover files ─────────────────────────────────────────────────────
-	walkOpts := walker.Options{
-		Recursive: cfg.recursive,
-		Include:   splitGlobs(cfg.include),
-		Exclude:   splitGlobs(cfg.exclude),
-	}
-
-	files, err := walker.Walk(paths, walkOpts)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error walking paths: %v\n", err)
-		os.Exit(1)
-	}
-	if len(files) == 0 {
-		fmt.Fprintln(os.Stderr, "error: no matching files found")
-		os.Exit(1)
-	}
-
-	// ── Count words in parallel ────────────────────────────────────────────
-	stats, err := counter.Count(ctx, files, counter.Options{
-		Workers: cfg.workers,
-	})
-
-	// ── Report results (even if ctx cancelled — partial results are useful)
-	repOpts := reporter.Options{
-		Format:     reporter.Format(cfg.format),
-		SortBy:     cfg.sortBy,
-		Descending: cfg.descending,
-		ShowBytes:  cfg.showBytes,
-		NoColor:    cfg.noColor || !isTTY(),
-	}
-
-	if printErr := reporter.Print(stats, repOpts); printErr != nil {
-		fmt.Fprintf(os.Stderr, "output error: %v\n", printErr)
-		os.Exit(1)
-	}
-
-	// Exit with error code if context was cancelled or any file failed.
-	if err != nil {
-		os.Exit(2) // partial results, interrupted
-	}
-	if len(stats.Errors) > 0 {
-		os.Exit(3) // completed but some files failed
-	}
+	err := fs.Parse(args)
+	return cfg, fs.Args(), err
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -175,12 +179,12 @@ func splitGlobs(s string) []string {
 	return out
 }
 
-// isTTY returns true if stdout is a terminal (colour is appropriate).
-// Falls back to false on any error (e.g. piped output).
-func isTTY() bool {
-	fi, err := os.Stdout.Stat()
-	if err != nil {
+// isTTY reports whether w is a terminal, where colour makes sense.
+func isTTY(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
 		return false
 	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
