@@ -1,0 +1,8 @@
+/bin/
+coverage.out
+coverage.html
+*.exe
+*.test
+.vscode/
+.idea/
+.DS_Store
