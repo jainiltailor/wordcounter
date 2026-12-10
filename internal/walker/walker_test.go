@@ -50,9 +50,9 @@ func TestWalk_SingleFile(t *testing.T) {
 func TestWalk_DirectoryNonRecursive(t *testing.T) {
 	t.Parallel()
 	root := createTree(t, map[string]string{
-		"a.txt":       "aa",
-		"b.txt":       "bb",
-		"sub/c.txt":   "cc", // should NOT appear
+		"a.txt":     "aa",
+		"b.txt":     "bb",
+		"sub/c.txt": "cc", // should NOT appear
 	})
 	files, err := walker.Walk([]string{root}, walker.Options{Recursive: false})
 	if err != nil {
@@ -67,9 +67,9 @@ func TestWalk_DirectoryNonRecursive(t *testing.T) {
 func TestWalk_DirectoryRecursive(t *testing.T) {
 	t.Parallel()
 	root := createTree(t, map[string]string{
-		"a.txt":         "aa",
-		"sub/b.txt":     "bb",
-		"sub/sub2/c.txt":"cc",
+		"a.txt":          "aa",
+		"sub/b.txt":      "bb",
+		"sub/sub2/c.txt": "cc",
 	})
 	files, err := walker.Walk([]string{root}, walker.Options{Recursive: true})
 	if err != nil {
@@ -138,17 +138,51 @@ func TestWalk_DeduplicatesPaths(t *testing.T) {
 	}
 }
 
-func TestWalk_MissingPathIsSkipped(t *testing.T) {
+// A missing path must reach the caller rather than disappear.
+func TestWalk_MissingPathIsKept(t *testing.T) {
 	t.Parallel()
-	real := createTree(t, map[string]string{"ok.txt": "ok"})
+	root := createTree(t, map[string]string{"ok.txt": "ok"})
 	files, err := walker.Walk([]string{
-		filepath.Join(real, "ok.txt"),
-		"/does/not/exist.txt",
+		filepath.Join(root, "ok.txt"),
+		filepath.Join(root, "missing.txt"),
 	}, walker.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 1 {
-		t.Errorf("expected 1 real file, got %d", len(files))
+	names := sortedNames(files)
+	if len(names) != 2 || names[0] != "missing.txt" || names[1] != "ok.txt" {
+		t.Errorf("got %v, want [missing.txt ok.txt]", names)
+	}
+}
+
+func TestWalk_ExpandsGlob(t *testing.T) {
+	t.Parallel()
+	root := createTree(t, map[string]string{"a.txt": "a", "b.txt": "b", "c.md": "c"})
+	files, err := walker.Walk([]string{filepath.Join(root, "*.txt")}, walker.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := sortedNames(files)
+	if len(names) != 2 || names[0] != "a.txt" || names[1] != "b.txt" {
+		t.Errorf("got %v, want [a.txt b.txt]", names)
+	}
+}
+
+func TestWalk_SkipsHiddenDirectories(t *testing.T) {
+	t.Parallel()
+	root := createTree(t, map[string]string{"a.txt": "a", ".git/config": "x"})
+	files, err := walker.Walk([]string{root}, walker.Options{Recursive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := sortedNames(files); len(names) != 1 || names[0] != "a.txt" {
+		t.Errorf("got %v, want [a.txt]", names)
+	}
+}
+
+func TestWalk_InvalidPattern(t *testing.T) {
+	t.Parallel()
+	if _, err := walker.Walk([]string{"."}, walker.Options{Include: []string{"[a"}}); err == nil {
+		t.Error("expected an error for a malformed pattern")
 	}
 }
