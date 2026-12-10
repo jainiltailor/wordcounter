@@ -129,7 +129,7 @@ func TestCount_MultipleFiles_Parallel(t *testing.T) {
 	var totalWords int64
 
 	for i := 0; i < numFiles; i++ {
-		words := i + 1                              // file i has i+1 words
+		words := i + 1 // file i has i+1 words
 		content := strings.Repeat("word ", words) + "\n"
 		files[i] = writeTemp(t, content)
 		totalWords += int64(words)
@@ -198,6 +198,93 @@ func TestCount_ContextCancellation(t *testing.T) {
 	_, err := counter.Count(ctx, files, counter.Options{Workers: 4})
 	if err == nil {
 		t.Error("expected error from cancelled context, got nil")
+	}
+}
+
+// Byte, character and line totals must describe the file exactly as stored.
+func TestCount_ExactTotals(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                       string
+		content                    string
+		lines, words, chars, bytes int64
+	}{
+		{"no final newline", "hello", 1, 1, 5, 5},
+		{"windows line endings", "a b\r\nc\r\n", 2, 3, 8, 8},
+		{"multi-byte characters", "é世\n", 1, 1, 3, 6},
+		{"truncated character", "a\xe4\xb8", 1, 1, 3, 3},
+		{"empty", "", 0, 0, 0, 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := writeTemp(t, tc.content)
+			stats, err := counter.Count(context.Background(), []string{path}, counter.Options{Workers: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := stats.Files[0]
+			if got.Lines != tc.lines || got.Words != tc.words || got.Chars != tc.chars || got.Bytes != tc.bytes {
+				t.Errorf("got lines=%d words=%d chars=%d bytes=%d, want %d %d %d %d",
+					got.Lines, got.Words, got.Chars, got.Bytes,
+					tc.lines, tc.words, tc.chars, tc.bytes)
+			}
+		})
+	}
+}
+
+// Lines above 1 MB used to fail because of the old scanner's limit.
+func TestCount_VeryLongLine(t *testing.T) {
+	t.Parallel()
+
+	const words = 600_000
+	path := writeTemp(t, strings.Repeat("word ", words)) // one 3 MB line
+	stats, err := counter.Count(context.Background(), []string{path}, counter.Options{Workers: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats.Errors) != 0 {
+		t.Fatalf("unexpected file error: %v", stats.Errors[0].Error)
+	}
+	if stats.Total.Words != words || stats.Total.Lines != 1 {
+		t.Errorf("got words=%d lines=%d, want %d and 1", stats.Total.Words, stats.Total.Lines, words)
+	}
+}
+
+// Multi-byte characters that fall across two buffer reads must be counted once.
+func TestCount_RuneSplitAcrossReads(t *testing.T) {
+	t.Parallel()
+
+	const runes = 100_000
+	for offset := 0; offset < 3; offset++ {
+		content := strings.Repeat("a", offset) + strings.Repeat("世", runes) // 3 bytes each
+		path := writeTemp(t, content)
+		stats, err := counter.Count(context.Background(), []string{path}, counter.Options{Workers: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := stats.Total.Chars, int64(runes+offset); got != want {
+			t.Errorf("offset %d: got %d chars, want %d", offset, got, want)
+		}
+		if got, want := stats.Total.Bytes, int64(len(content)); got != want {
+			t.Errorf("offset %d: got %d bytes, want %d", offset, got, want)
+		}
+	}
+}
+
+// A file listed twice must appear twice, so the rows add up to the total.
+func TestCount_DuplicateInput(t *testing.T) {
+	t.Parallel()
+
+	path := writeTemp(t, "one two\n")
+	stats, err := counter.Count(context.Background(), []string{path, path}, counter.Options{Workers: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats.Files) != 2 || stats.Total.Words != 4 {
+		t.Errorf("got %d files and %d words, want 2 and 4", len(stats.Files), stats.Total.Words)
 	}
 }
 
